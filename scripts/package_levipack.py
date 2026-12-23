@@ -2,7 +2,7 @@ import argparse, json, struct, zipfile, zlib
 from pathlib import Path
 
 NAME = "LeviXray"
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 ENTRY = "libLeviXray.so"
 
 def make_icon(path):
@@ -39,6 +39,7 @@ def main():
         "author": "LeviXray",
         "description": "Xray ore: outline ore tembus tembok, warna sesuai ore, netherite RGB.",
         "version": VERSION,
+        "minecraft_versions": ["1.26.71*"],
         "entry": ENTRY,
         "icon": "icon.png",
         "overwrite_files": ["icon.png"],

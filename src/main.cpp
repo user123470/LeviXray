@@ -18,6 +18,8 @@
 #include <cmath>
 #include <cstdint>
 #include <csignal>
+#include <csetjmp>
+#include <sys/syscall.h>
 #include <cstring>
 #include <ucontext.h>
 #include <dlfcn.h>
@@ -43,13 +45,15 @@
 namespace {
 
 // ============================== offset (1.26.6x) ==============================
-constexpr size_t kActorStateVector = 0x228;
-constexpr size_t kActorRotation = 0x238;
+// offset diperbarui ke 1.26.71 (nilai lama 1.26.6x ada di komentar)
+constexpr size_t kActorStateVector = 0x230;   // lama 0x228
+constexpr size_t kActorRotation = 0x240;      // lama 0x238
 constexpr size_t kActorDimension = 0x1E0;
 constexpr size_t kDimensionBlockSource = 208;
-constexpr size_t kLevelRendererPlayer = 0x430;
-constexpr size_t kCamPos = 0x614;
-constexpr size_t kSelectionOverlayMaterial = 0x10A0;
+constexpr size_t kLevelRendererPlayer = 0x440; // lama 0x430
+constexpr size_t kCamPos = 0x61C;              // lama 0x614
+constexpr size_t kSelectionBoxMaterial = 0x1090;     // baru: dipakai BedrockTools untuk garis tembus tembok
+constexpr size_t kSelectionOverlayMaterial = 0x1030; // lama 0x10A0 (tidak dipakai lagi)
 constexpr size_t kScreenColorHolder = 0x30;
 constexpr size_t kScreenTessellator = 0xB0;
 constexpr size_t kShaderColorDirty = 0x10;
@@ -63,6 +67,12 @@ constexpr size_t kHashedStringStr = 0x8;
 struct Vec3 { float x, y, z; };
 struct BlockPos { int x, y, z; };
 struct Box { Vec3 mn, mx; };
+
+// pointer masuk akal? (buang tag byte atas Android, tolak null / nilai kecil / di luar ruang alamat)
+inline bool okPtr(uintptr_t p) {
+    const uintptr_t a = p & 0x00FFFFFFFFFFFFFFULL;
+    return a >= 0x10000 && a < 0x0001000000000000ULL && (a & 3) == 0;
+}
 
 // ============================== ore ==============================
 enum Ore : int { OCoal = 0, OIron, OCopper, OGold, ORedstone, OLapis, ODiamond, OEmerald, OQuartz, ODebris, OreCount };
@@ -189,13 +199,17 @@ void (*s_tickOrig)(void*) = nullptr;
 
 void* g_player = nullptr;
 Vec3 g_playerPos{0, 0, 0};
-uintptr_t g_addr[8] = {};
+uintptr_t g_addr[9] = {};
 
-// ============================== jejak tahap + penangkap crash ==============================
+// ============================== jejak tahap + penangkap crash + pelindung ==============================
 // Menulis tahap terakhir ke trace.txt (folder config mod). Kalau game crash, baris terakhir = lokasi masalah.
+// PELINDUNG: kalau kode mod sendiri kena SIGSEGV/SIGBUS (pointer salah, offset geser, dsb), kita lompat balik
+// (siglongjmp) dan mematikan mod, jadi game TIDAK ikut crash. Lokasinya dicatat di trace.txt.
 int g_traceFd = -1;
 struct sigaction g_oldSig[4];
 const int kSigs[4] = {SIGSEGV, SIGBUS, SIGILL, SIGABRT};
+const char* volatile g_stage = "init";
+std::atomic_bool s_dead{false};            // true = mod dimatikan karena fault
 
 void trace(const char* msg) {
     if (g_traceFd < 0) return;
@@ -204,6 +218,22 @@ void trace(const char* msg) {
     if (n > 0) (void)!write(g_traceFd, buf, (size_t)n);
 }
 void traceOnce(bool& flag, const char* msg) { if (!flag) { flag = true; trace(msg); } }
+
+struct FaultGuard { sigjmp_buf buf; std::atomic<pid_t> tid{0}; };
+FaultGuard g_gTick, g_gRender;
+inline pid_t selfTid() { return (pid_t)syscall(SYS_gettid); }
+
+// jalankan fn(arg); false kalau fn kena fault (dan kita sudah lompat balik)
+bool runGuarded(FaultGuard& gd, void (*fn)(void*), void* arg) {
+    gd.tid.store(selfTid());
+    if (sigsetjmp(gd.buf, 0) == 0) {
+        fn(arg);
+        gd.tid.store(0);
+        return true;
+    }
+    gd.tid.store(0);
+    return false;
+}
 
 void crashHandler(int sig, siginfo_t* info, void* uc) {
     char buf[320];
@@ -223,10 +253,42 @@ void crashHandler(int sig, siginfo_t* info, void* uc) {
     char w1[96], w2[96];
     where(pc, w1, sizeof(w1));
     where(lr, w2, sizeof(w2));
-    int n = snprintf(buf, sizeof(buf), "CRASH sig=%d fault=%p pc=%s lr=%s\n", sig, info ? info->si_addr : nullptr, w1, w2);
+
+    if (sig == SIGSEGV || sig == SIGBUS) {
+        const pid_t t = selfTid();
+        FaultGuard* gd = g_gTick.tid.load() == t ? &g_gTick : (g_gRender.tid.load() == t ? &g_gRender : nullptr);
+        if (gd) {
+            int n = snprintf(buf, sizeof(buf), "FAULT di kode mod (ditahan, game tidak crash) stage=%s sig=%d fault=%p pc=%s lr=%s -> mod dimatikan\n",
+                             g_stage, sig, info ? info->si_addr : nullptr, w1, w2);
+            if (g_traceFd >= 0 && n > 0) (void)!write(g_traceFd, buf, (size_t)n);
+            s_dead.store(true);
+            gd->tid.store(0);
+            siglongjmp(gd->buf, 1);
+        }
+    }
+    int n = snprintf(buf, sizeof(buf), "CRASH sig=%d fault=%p pc=%s lr=%s stage=%s\n", sig, info ? info->si_addr : nullptr, w1, w2, g_stage);
     if (g_traceFd >= 0 && n > 0) (void)!write(g_traceFd, buf, (size_t)n);
     for (int i = 0; i < 4; ++i)                       // kembalikan handler asli lalu biarkan crash berjalan normal
         if (kSigs[i] == sig) sigaction(sig, &g_oldSig[i], nullptr);
+}
+
+void installHandler(int i) {
+    struct sigaction sa;
+    std::memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = crashHandler;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;   // NODEFER: sinyal tidak terblokir setelah siglongjmp
+    sigemptyset(&sa.sa_mask);
+    sigaction(kSigs[i], &sa, &g_oldSig[i]);
+}
+
+// game bisa memasang handler-nya sendiri SETELAH mod load -> pasang ulang kalau tertimpa
+void ensureCrashHandlers() {
+    for (int i = 0; i < 4; ++i) {
+        struct sigaction cur;
+        if (sigaction(kSigs[i], nullptr, &cur) != 0) continue;
+        if ((cur.sa_flags & SA_SIGINFO) && cur.sa_sigaction == crashHandler) continue;
+        installHandler(i);
+    }
 }
 
 void installCrashLogger() {
@@ -236,13 +298,8 @@ void installCrashLogger() {
         std::filesystem::create_directories(p);
         g_traceFd = open((p / "trace.txt").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     } catch (...) {}
-    struct sigaction sa;
-    std::memset(&sa, 0, sizeof(sa));
-    sa.sa_sigaction = crashHandler;
-    sa.sa_flags = SA_SIGINFO;
-    sigemptyset(&sa.sa_mask);
-    for (int i = 0; i < 4; ++i) sigaction(kSigs[i], &sa, &g_oldSig[i]);
-    trace("trace dimulai (LeviXray)");
+    for (int i = 0; i < 4; ++i) installHandler(i);
+    trace("trace dimulai (LeviXray, target 1.26.71)");
 }
 
 std::atomic<long long> s_lastTickMs{0};   // kapan tick pemain terakhir (deteksi keluar world / loading)
@@ -274,13 +331,16 @@ struct MatPtr {
 };
 MatPtr s_mat;
 
+typedef void (*GetMaterial_t)(MatPtr*, void*, const HashedStr*);
+GetMaterial_t s_getMatFn = nullptr;
+
 uintptr_t resolveADRP(uint32_t* insns, size_t count, uint32_t reg) {
     for (size_t i = 0; i < count; i++) {
         uint32_t insn = insns[i];
         if ((insn & 0x1F) != reg) continue;
         if ((insn & 0x9F000000) == 0x90000000) {
             uintptr_t page = ((uintptr_t)&insns[i] & ~0xFFFULL)
-                + ((int64_t)((uint64_t)((insn >> 3) & 0x1FFFFC | (insn >> 29) & 3) << 43) >> 31);
+                + ((int64_t)((uint64_t)(((insn >> 3) & 0x1FFFFC) | ((insn >> 29) & 3)) << 43) >> 31);
             for (size_t j = i + 1; j < count; j++) {
                 uint32_t add = insns[j];
                 if ((add & 0xFF000000) == 0x91000000 && ((add >> 5) & 0x1F) == reg && (add & 0x1F) == reg) {
@@ -296,21 +356,25 @@ uintptr_t resolveADRP(uint32_t* insns, size_t count, uint32_t reg) {
 }
 
 MatPtr getMaterial(const char* name) {
-    if (!s_matGroup) return {};
+    MatPtr out;
+    if (!s_matGroup || !s_getMatFn) return out;
     HashedStr hs(name);
-    void** vt = *reinterpret_cast<void***>(s_matGroup);
-    if (!vt || !vt[kVtMaterialGroupGetMaterial]) return {};
-    using Fn = MatPtr (*)(void*, const HashedStr*);
-    return reinterpret_cast<Fn>(vt[kVtMaterialGroupGetMaterial])((void*)s_matGroup, &hs);
+    s_getMatFn(&out, (void*)s_matGroup, &hs);   // 1.26.71: fungsi (MaterialPtr* out, group, nama), sama seperti BedrockTools
+    return out;
 }
+
+std::byte* g_scHolder = nullptr;   // dipakai untuk memulihkan warna shader kalau terjadi fault
+float g_scSaved[4]{};
 
 class ScopedShaderColor {
 public:
     explicit ScopedShaderColor(void* screenContext) {
         if (!screenContext) return;
         mHolder = *reinterpret_cast<std::byte**>(static_cast<std::byte*>(screenContext) + kScreenColorHolder);
-        if (!mHolder) return;
+        if (!okPtr((uintptr_t)mHolder)) { mHolder = nullptr; return; }
         std::memcpy(mSaved, mHolder, sizeof(mSaved));
+        std::memcpy(g_scSaved, mSaved, sizeof(g_scSaved));
+        g_scHolder = mHolder;
         const float white[4] = {1, 1, 1, 1};
         std::memcpy(mHolder, white, sizeof(white));
         mHolder[kShaderColorDirty] = std::byte{1};
@@ -319,6 +383,7 @@ public:
         if (!mHolder) return;
         std::memcpy(mHolder, mSaved, sizeof(mSaved));
         mHolder[kShaderColorDirty] = std::byte{1};
+        g_scHolder = nullptr;
     }
     explicit operator bool() const { return mHolder != nullptr; }
     ScopedShaderColor(const ScopedShaderColor&) = delete;
@@ -605,7 +670,7 @@ int8_t classifyName(std::string s) {
 int8_t classifySlow(const void* block) {
     auto base = reinterpret_cast<uintptr_t>(block);
     auto type = *reinterpret_cast<uintptr_t*>(base + kBlockType);
-    if (!type) return 0;
+    if (!okPtr(type)) return 0;
     auto* name = reinterpret_cast<const std::string*>(type + kBlockTypeNameInfo + kNameInfoFullName + kHashedStringStr);
     return classifyName(*name);
 }
@@ -728,13 +793,14 @@ void writeStatus() {
           << "ore ditemukan: " << (s_shown.size() + s_building.size()) << "\n"
           << "sig ok: tick=" << (g_addr[0] != 0) << " renderLevel=" << (g_addr[1] != 0)
           << " tess=" << (g_addr[2] && g_addr[3] && g_addr[4]) << " mesh=" << (g_addr[5] != 0)
-          << " getBlock=" << (g_addr[7] != 0) << "\n";
+          << " getBlock=" << (g_addr[7] != 0) << " getMaterial=" << (g_addr[8] != 0) << "\n"
+          << "mod dimatikan karena fault: " << s_dead.load() << "\n";
     } catch (...) {}
 }
 
-void renderLevelHook(void* self, void* screenContext, void* a3) {
+void renderBody(void* self, void* screenContext) {
     using clk = std::chrono::steady_clock;
-    if (s_renderLevelOrig) s_renderLevelOrig(self, screenContext, a3);
+    g_stage = "render:awal";
 
     if (!enabled() || !g_player) { s_overrideLines.store(false); return; }
     traceOnce(s_tFirstRender, "renderLevel pertama");
@@ -752,7 +818,7 @@ void renderLevelHook(void* self, void* screenContext, void* a3) {
         traceOnce(s_tWarm, "world stabil, mulai scan dan gambar");
     }
     if (!s_begin || !s_color || !s_vertex || !s_renderMesh || !s_getBlock) return;
-    if (!screenContext || (uintptr_t)screenContext < 0x1000) return;
+    if (!okPtr((uintptr_t)screenContext) || !okPtr((uintptr_t)self)) return;
 
     const auto now = clk::now();
     const long dtMs = s_lastFrame.time_since_epoch().count() == 0 ? 16
@@ -767,16 +833,25 @@ void renderLevelHook(void* self, void* screenContext, void* a3) {
     if (now - s_lastStatus > std::chrono::seconds(5)) { s_lastStatus = now; writeStatus(); }
 
     uintptr_t tessPtr = *(uintptr_t*)((uintptr_t)screenContext + kScreenTessellator);
-    if (tessPtr < 0x1000) return;
+    if (!okPtr(tessPtr)) return;
     void* tess = (void*)tessPtr;
 
     uintptr_t lrp = *(uintptr_t*)((uintptr_t)self + kLevelRendererPlayer);
-    if (lrp < 0x1000) return;
+    if (!okPtr(lrp)) return;
     Vec3 cam{*(float*)(lrp + kCamPos), *(float*)(lrp + kCamPos + 4), *(float*)(lrp + kCamPos + 8)};
 
-    if (!s_mat && s_matGroup) s_mat = getMaterial("selection_box");
+    // material garis: sama seperti BedrockTools 1.26.71 (selection box material milik LevelRendererPlayer)
+    void* matLines = nullptr;
+    {
+        std::byte* sel = reinterpret_cast<std::byte*>(lrp) + kSelectionBoxMaterial;
+        if (*reinterpret_cast<void**>(sel)) matLines = sel;
+    }
+    if (!matLines) {
+        if (!s_mat && s_matGroup) s_mat = getMaterial("selection_box");   // cadangan
+        if (s_mat) matLines = (void*)&s_mat;
+    }
     if (!s_matUi && s_matGroup && g.useQuads) s_matUi = getMaterial("ui_fill_color");
-    void* matLines = s_mat ? (void*)&s_mat : (void*)(lrp + kSelectionOverlayMaterial);
+    if (!matLines) return;
 
     if (!s_glInit) {
         GLfloat r[2] = {1.f, 1.f};
@@ -809,7 +884,7 @@ void renderLevelHook(void* self, void* screenContext, void* a3) {
     {
         uintptr_t rotPtr = *(uintptr_t*)((uintptr_t)g_player + kActorRotation);
         float pitch = 0.f, yaw = 0.f;
-        if (rotPtr) { pitch = ((float*)rotPtr)[0]; yaw = ((float*)rotPtr)[1]; }
+        if (okPtr(rotPtr)) { pitch = ((float*)rotPtr)[0]; yaw = ((float*)rotPtr)[1]; }
         constexpr float D2R = 3.14159265f / 180.f;
         float sy = std::sin(yaw * D2R), cy = std::cos(yaw * D2R);
         float sp = std::sin(pitch * D2R), cp = std::cos(pitch * D2R);
@@ -817,9 +892,9 @@ void renderLevelHook(void* self, void* screenContext, void* a3) {
     }
 
     uintptr_t dim = *(uintptr_t*)((uintptr_t)g_player + kActorDimension);
-    if (dim < 0x10000) return;
+    if (!okPtr(dim)) return;
     uintptr_t region = *(uintptr_t*)(dim + kDimensionBlockSource);
-    if (region < 0x10000) return;
+    if (!okPtr(region)) return;
 
     bool anyOn = false;
     for (int i = 0; i < OreCount; ++i) anyOn = anyOn || g.show[i];
@@ -831,6 +906,7 @@ void renderLevelHook(void* self, void* screenContext, void* a3) {
     if (dtMs > 40) budgetUs = std::max(400L, budgetUs / 4);
     else if (dtMs > 28) budgetUs = std::max(600L, budgetUs / 2);
     traceOnce(s_tScan, "scan pertama");
+    g_stage = "render:scan";
     stepScan((void*)region, c, rxz, ry, budgetUs);
 
     const float maxD = (float)rxz + 16.f;
@@ -855,10 +931,12 @@ void renderLevelHook(void* self, void* screenContext, void* a3) {
     draw(s_shown);
     draw(s_building);
 
+    g_stage = "render:gambar";
     traceOnce(s_tDraw, "kirim gambar pertama ke game");
     // warna RGB netherite (berputar terus)
     const float hue = (float)std::fmod(std::chrono::duration<double>(now.time_since_epoch()).count() * (g.rainbowSpeed / 100.0), 1.0);
 
+    constexpr size_t kBatch = 1024;   // maks vertex per draw (BedrockTools juga membatasi 1024)
     for (int i = 0; i < OreCount; ++i) {
         CatBuf& cb = s_bufs[i];
         float r, gg, b, a = 1.f;
@@ -868,36 +946,72 @@ void renderLevelHook(void* self, void* screenContext, void* a3) {
             r = ((col >> 16) & 0xFF) / 255.f; gg = ((col >> 8) & 0xFF) / 255.f; b = (col & 0xFF) / 255.f;
             a = ((col >> 24) & 0xFF) / 255.f;
         }
-        char pad[0x58];
-        if (quads) {
-            const size_t nq = cb.qo.size() / 3;
-            if (!nq) continue;
-            s_begin(tess, nullptr, 1 /*QuadList*/, (int)nq, 0);
+        const std::vector<float>& src = quads ? cb.qo : cb.lines;
+        const size_t total = src.size() / 3;
+        if (!total) continue;
+        void* mat = quads ? (void*)&s_matUi : matLines;
+        const int mode = quads ? 1 /*QuadList*/ : 4 /*LineList*/;
+        const float* p = src.data();
+        for (size_t off = 0; off < total; off += kBatch) {
+            const size_t cnt = std::min(kBatch, total - off);
+            s_begin(tess, nullptr, mode, (int)cnt, 0);
             s_color(tess, r, gg, b, a);
-            const float* p = cb.qo.data();
-            for (size_t k = 0; k < nq; ++k) s_vertex(tess, p[k * 3], p[k * 3 + 1], p[k * 3 + 2]);
+            for (size_t k = 0; k < cnt; ++k) {
+                const float* q = p + (off + k) * 3;
+                s_vertex(tess, q[0], q[1], q[2]);
+            }
+            char pad[0x58];
             std::memset(pad, 0, sizeof(pad));
-            s_renderMesh(screenContext, tess, (void*)&s_matUi, pad);
-        } else {
-            const size_t nv = cb.lines.size() / 3;
-            if (!nv) continue;
-            s_begin(tess, nullptr, 4 /*LineList*/, (int)nv, 0);
-            s_color(tess, r, gg, b, a);
-            const float* p = cb.lines.data();
-            for (size_t k = 0; k < nv; ++k) s_vertex(tess, p[k * 3], p[k * 3 + 1], p[k * 3 + 2]);
-            std::memset(pad, 0, sizeof(pad));
-            s_renderMesh(screenContext, tess, matLines, pad);
+            s_renderMesh(screenContext, tess, mat, pad);
+        }
+    }
+}
+
+struct RenderArgs { void* self; void* sc; };
+void renderThunk(void* p) { auto* a = static_cast<RenderArgs*>(p); renderBody(a->self, a->sc); }
+
+// dipanggil setelah fault: pulihkan state game yang mungkin sempat kita ubah
+void onFault(const char* where) {
+    s_overrideLines.store(false);
+    if (g_scHolder) {                              // kembalikan warna shader
+        std::memcpy(g_scHolder, g_scSaved, sizeof(g_scSaved));
+        g_scHolder[kShaderColorDirty] = std::byte{1};
+        g_scHolder = nullptr;
+    }
+    char m[120];
+    snprintf(m, sizeof(m), "mod dimatikan setelah fault di %s (stage=%s)", where, g_stage);
+    trace(m);
+}
+
+void renderLevelHook(void* self, void* screenContext, void* a3) {
+    if (s_renderLevelOrig) s_renderLevelOrig(self, screenContext, a3);
+    if (s_dead.load(std::memory_order_relaxed)) return;
+    static long long s_lastHandlerCheck = 0;
+    const long long t = nowMsSteady();
+    if (t - s_lastHandlerCheck > 1000) { s_lastHandlerCheck = t; ensureCrashHandlers(); }
+    RenderArgs ra{self, screenContext};
+    if (!runGuarded(g_gRender, renderThunk, &ra)) onFault("render");
+}
+
+void tickBody(void* actor) {
+    g_stage = "tick";
+    if (!okPtr((uintptr_t)actor)) return;
+    uintptr_t svc = *(uintptr_t*)((uintptr_t)actor + kActorStateVector);
+    if (okPtr(svc)) {
+        Vec3 v = *(Vec3*)svc;
+        if (std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z)) {
+            g_playerPos = v;
+            g_player = actor;      // hanya dianggap pemain kalau posisinya masuk akal
         }
     }
 }
 
 void tickHook(void* actor) {
     if (s_tickOrig) s_tickOrig(actor);
+    if (s_dead.load(std::memory_order_relaxed)) return;
     traceOnce(s_tFirstTick, "tick pertama");
     s_lastTickMs.store(nowMsSteady(), std::memory_order_relaxed);
-    g_player = actor;
-    uintptr_t svc = *(uintptr_t*)((uintptr_t)actor + kActorStateVector);
-    if (svc) g_playerPos = *(Vec3*)svc;
+    if (!runGuarded(g_gTick, tickBody, actor)) onFault("tick");
 }
 
 // ============================== menu ==============================
@@ -960,15 +1074,16 @@ bool resolveSigs() {
     std::lock_guard lk(s_mutex);
     if (s_resolved) return true;
     struct Guard { bool prev; Guard() : prev(s_inDlopen) { s_inDlopen = true; } ~Guard() { s_inDlopen = prev; } } guard;
-    const char* pats[8] = {sig::NormalTick, sig::RenderLevel, sig::TessellatorBegin, sig::TessellatorColor,
+    const char* pats[9] = {sig::NormalTick, sig::RenderLevel, sig::TessellatorBegin, sig::TessellatorColor,
                            sig::TessellatorVertex, sig::MeshHelpersRenderMeshImmediately2, sig::RenderMaterialGroupCommon,
-                           sig::BlockSourceGetBlock};
-    std::vector<std::string> v(pats, pats + 8);
+                           sig::BlockSourceGetBlock, sig::RenderMaterialGroupGetMaterial};
+    const int adj[9] = {0, 0, 0, 0, sig::kAdjTessellatorVertex, 0, 0, 0, 0};
+    std::vector<std::string> v(pats, pats + 9);
     auto res = pl::memory::resolveSignatures(v, "libminecraftpe.so");
     bool any = false;
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 9; ++i) {
         auto it = res.find(v[i]);
-        g_addr[i] = it != res.end() ? it->second : 0;
+        g_addr[i] = (it != res.end() && it->second) ? (uintptr_t)((intptr_t)it->second + adj[i]) : 0;
         any = any || g_addr[i];
     }
     s_resolved = any;
@@ -981,8 +1096,8 @@ bool installAll() {
     if (!s_resolved) return false;
     {
         char m[160];
-        snprintf(m, sizeof(m), "installAll: sig tick=%d render=%d tess=%d mesh=%d matgrp=%d getBlock=%d", g_addr[0] != 0, g_addr[1] != 0,
-                 g_addr[2] && g_addr[3] && g_addr[4], g_addr[5] != 0, g_addr[6] != 0, g_addr[7] != 0);
+        snprintf(m, sizeof(m), "installAll: sig tick=%d render=%d tess=%d mesh=%d matgrp=%d getBlock=%d getMat=%d", g_addr[0] != 0, g_addr[1] != 0,
+                 g_addr[2] && g_addr[3] && g_addr[4], g_addr[5] != 0, g_addr[6] != 0, g_addr[7] != 0, g_addr[8] != 0);
         trace(m);
     }
     s_begin = (Tess_begin_t)g_addr[2];
@@ -990,6 +1105,7 @@ bool installAll() {
     s_vertex = (Tess_vertex_t)g_addr[4];
     s_renderMesh = (RenderMesh_t)g_addr[5];
     s_getBlock = (GetBlock_t)g_addr[7];
+    s_getMatFn = (GetMaterial_t)g_addr[8];
     if (g_addr[6]) {
         uintptr_t grp = resolveADRP(reinterpret_cast<uint32_t*>(g_addr[6]), 2, 0);
         if (grp) s_matGroup = grp + kMaterialGroupOffset;
