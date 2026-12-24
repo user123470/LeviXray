@@ -61,7 +61,7 @@ constexpr size_t kMaterialGroupOffset = 32;
 constexpr size_t kVtMaterialGroupGetMaterial = 2;
 constexpr size_t kBlockType = 0x68;
 constexpr size_t kBlockTypeNameInfo = 0x88;
-constexpr size_t kNameInfoFullName = 0x40;
+constexpr size_t kNameInfoFullName = 0x48;   // 1.26.71 (lama 0x40 di 1.26.6x)
 constexpr size_t kHashedStringStr = 0x8;
 
 struct Vec3 { float x, y, z; };
