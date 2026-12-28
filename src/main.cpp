@@ -61,7 +61,7 @@ constexpr size_t kMaterialGroupOffset = 32;
 constexpr size_t kVtMaterialGroupGetMaterial = 2;
 constexpr size_t kBlockType = 0x68;
 constexpr size_t kBlockTypeNameInfo = 0x88;
-constexpr size_t kNameInfoFullName = 0x48;   // 1.26.71 (lama 0x40 di 1.26.6x)
+constexpr size_t kNameInfoFullName = 0x40;
 constexpr size_t kHashedStringStr = 0x8;
 
 struct Vec3 { float x, y, z; };
@@ -591,7 +591,7 @@ void emitSeg(CatBuf& b, Vec3 a, Vec3 c, const Rc& rc) {
     }
     if (nl < 1e-6f) return;
     n = mul3(n, 1.f / nl);
-    float za = std::max(0.3f, dot3(a, rc.fwd)), zc = std::max(0.3f, dot3(c, rc.fwd));
+    float za = std::max(0.3f, std::sqrt(dot3(a, a))), zc = std::max(0.3f, std::sqrt(dot3(c, c)));   // jarak ke kamera
     if (rc.quads) {
         float ha = 0.5f * rc.widthPx * rc.kpx * za, hc = 0.5f * rc.widthPx * rc.kpx * zc;
         pushQuad2(b.qo, add3(a, mul3(n, -ha)), add3(a, mul3(n, ha)), add3(c, mul3(n, hc)), add3(c, mul3(n, -hc)));
@@ -807,10 +807,11 @@ void renderBody(void* self, void* screenContext) {
     {
         // tunggu world stabil: tick pemain harus masih berjalan, lalu tahan 4 detik sebelum scan/gambar
         const long long t = nowMsSteady();
-        if (t - s_lastTickMs.load(std::memory_order_relaxed) > 700) {
-            s_worldSince = 0;
-            resetScan();
+        const long long gap = t - s_lastTickMs.load(std::memory_order_relaxed);
+        if (gap > 700) {
+            // tick macet (lag / loading / pause): berhenti menggambar sementara, tapi hasil scan JANGAN dibuang
             s_overrideLines.store(false);
+            if (gap > 3000) { s_worldSince = 0; resetScan(); }   // benar-benar keluar world -> mulai dari awal
             return;
         }
         if (s_worldSince == 0) s_worldSince = t;
@@ -821,9 +822,12 @@ void renderBody(void* self, void* screenContext) {
     if (!okPtr((uintptr_t)screenContext) || !okPtr((uintptr_t)self)) return;
 
     const auto now = clk::now();
-    const long dtMs = s_lastFrame.time_since_epoch().count() == 0 ? 16
+    const long dtRaw = s_lastFrame.time_since_epoch().count() == 0 ? 16
         : (long)std::chrono::duration_cast<std::chrono::milliseconds>(now - s_lastFrame).count();
     s_lastFrame = now;
+    static float s_dtEma = 16.f;
+    s_dtEma = s_dtEma * 0.92f + (float)std::min(dtRaw, 200L) * 0.08f;
+    const long dtMs = (long)s_dtEma;      // hanya untuk jatah waktu scan, TIDAK dipakai untuk jumlah ore yang digambar
 
     if (s_cfgDirty && now - s_lastCfgWrite > std::chrono::seconds(1)) {
         s_cfgDirty = false;
@@ -881,16 +885,6 @@ void renderBody(void* self, void* screenContext) {
 
     for (auto& b : s_bufs) { b.lines.clear(); b.qo.clear(); b.qf.clear(); }
 
-    {
-        uintptr_t rotPtr = *(uintptr_t*)((uintptr_t)g_player + kActorRotation);
-        float pitch = 0.f, yaw = 0.f;
-        if (okPtr(rotPtr)) { pitch = ((float*)rotPtr)[0]; yaw = ((float*)rotPtr)[1]; }
-        constexpr float D2R = 3.14159265f / 180.f;
-        float sy = std::sin(yaw * D2R), cy = std::cos(yaw * D2R);
-        float sp = std::sin(pitch * D2R), cp = std::cos(pitch * D2R);
-        rc.fwd = {-sy * cp, -sp, cy * cp};
-    }
-
     uintptr_t dim = *(uintptr_t*)((uintptr_t)g_player + kActorDimension);
     if (!okPtr(dim)) return;
     uintptr_t region = *(uintptr_t*)(dim + kDimensionBlockSource);
@@ -911,25 +905,34 @@ void renderBody(void* self, void* screenContext) {
 
     const float maxD = (float)rxz + 16.f;
     const float maxD2 = maxD * maxD * 1.5f;
-    int budget = std::clamp(g.maxTargets, 50, 1000);
-    if (dtMs > 40) budget /= 3; else if (dtMs > 28) budget /= 2;
+    const size_t want = (size_t)std::clamp(g.maxTargets, 50, 1000);   // jumlah tetap, tidak ikut FPS
     constexpr float e = 0.003f;
-    auto draw = [&](const std::vector<Found>& list) {
+    struct Cand { const Found* f; float d2; };
+    static std::vector<Cand> cands;
+    cands.clear();
+    auto collect = [&](const std::vector<Found>& list) {
         for (const Found& f : list) {
-            if (budget <= 0) return;
             const int ore = f.ore - 1;
             if (ore < 0 || ore >= OreCount || !g.show[ore]) continue;
             float dx = f.pos.x + 0.5f - cam.x, dy = f.pos.y + 0.5f - cam.y, dz = f.pos.z + 0.5f - cam.z;
-            if (dx * dx + dy * dy + dz * dz > maxD2) continue;
-            if (dx * rc.fwd.x + dy * rc.fwd.y + dz * rc.fwd.z < -3.f) continue;    // di belakang kamera
-            float x = (float)f.pos.x, y = (float)f.pos.y, z = (float)f.pos.z;
-            Box bx{{x - e, y - e, z - e}, {x + 1 + e, y + 1 + e, z + 1 + e}};
-            emitBox(s_bufs[ore], bx, cam, rc);
-            --budget;
+            float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 > maxD2) continue;
+            cands.push_back({&f, d2});
         }
     };
-    draw(s_shown);
-    draw(s_building);
+    collect(s_shown);
+    if (s_shown.empty()) collect(s_building);   // scan pertama; setelah itu hasil lama tetap tampil sampai scan baru selesai
+    if (cands.size() > want) {                   // ambil yang paling dekat -> pilihan stabil antar frame
+        std::nth_element(cands.begin(), cands.begin() + want, cands.end(),
+                         [](const Cand& x, const Cand& y) { return x.d2 < y.d2; });
+        cands.resize(want);
+    }
+    for (const Cand& cd : cands) {
+        const Found& f = *cd.f;
+        float x = (float)f.pos.x, y = (float)f.pos.y, z = (float)f.pos.z;
+        Box bx{{x - e, y - e, z - e}, {x + 1 + e, y + 1 + e, z + 1 + e}};
+        emitBox(s_bufs[f.ore - 1], bx, cam, rc);
+    }
 
     g_stage = "render:gambar";
     traceOnce(s_tDraw, "kirim gambar pertama ke game");
